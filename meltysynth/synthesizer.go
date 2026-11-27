@@ -15,6 +15,7 @@ type Synthesizer struct {
 	BlockSize             int32
 	MaximumPolyphony      int32
 	EnableReverbAndChorus bool
+	InterpolationMode     int32
 
 	minimumVoiceDuration int32
 
@@ -48,6 +49,7 @@ func NewSynthesizer(sf *SoundFont, settings *SynthesizerSettings) (*Synthesizer,
 	result.BlockSize = settings.BlockSize
 	result.MaximumPolyphony = settings.MaximumPolyphony
 	result.EnableReverbAndChorus = settings.EnableReverbAndChorus
+	result.InterpolationMode = settings.InterpolationMode
 
 	result.minimumVoiceDuration = settings.SampleRate / 500
 

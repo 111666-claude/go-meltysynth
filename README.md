@@ -8,6 +8,7 @@ Go-MeltySynth is a SoundFont synthesizer written in Go, ported from [MeltySynth 
 
 * Suitable for both real-time and offline synthesis.
 * Support for standard MIDI files.
+* Selectable oscillator interpolation: linear (default, two-point) or Catmull-Rom cubic (four-point) for better waveform detail when low sample rate instruments are played at high pitches.
 * No dependencies other than the standard library.
 
 
@@ -47,6 +48,20 @@ right := make([]float32, length)
 // Render the waveform.
 synthesizer.Render(left, right)
 ```
+
+To use Catmull-Rom cubic interpolation instead of the default linear
+interpolation, set `InterpolationMode` on the settings:
+
+```go
+settings := meltysynth.NewSynthesizerSettings(44100)
+settings.InterpolationMode = meltysynth.InterpolationCatmullRom
+synthesizer, _ := meltysynth.NewSynthesizer(soundFont, settings)
+```
+
+The default (`InterpolationLinear`) reproduces the original rendering
+sample-for-sample. Catmull-Rom uses the four sample points around each
+playback position and applies to both one-shot and looping samples; expect
+slight overshoot (up to about 12.5%) at sharp transients.
 
 Another example code to synthesize a MIDI file:
 
