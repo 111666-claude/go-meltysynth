@@ -68,6 +68,22 @@ type voice struct {
 
 	voiceState  int32
 	voiceLength int32
+
+	// Smooth voice stealing state.
+	// A voice is either fading in (a fresh voice which replaced a stolen one),
+	// fading out (a stolen voice rendering its tail), or not fading at all.
+	// The fade gain is applied on top of the mix gain when the block is
+	// written to the output; it does not affect the envelope or priority.
+	fadeOut          bool
+	fadeTotal        int32
+	fadeRemaining    int32
+	fadeStartGain    float32
+	previousFadeGain float32
+	currentFadeGain  float32
+
+	// Set by the voice collection when this voice replaces a stolen one.
+	// The next start call turns it into a fade-in.
+	fadeInPending int32
 }
 
 func newVoice(s *Synthesizer) *voice {
@@ -130,6 +146,24 @@ func (v *voice) start(region regionPair, channel int32, key int32, velocity int3
 
 	v.voiceState = voice_Playing
 	v.voiceLength = 0
+
+	// If this voice replaces a stolen one, ramp the gain in over the stealing
+	// transition so that the new note does not pop in at full amplitude.
+	// The note itself still starts at the original event time.
+	v.fadeOut = false
+	v.fadeStartGain = 0
+	if v.fadeInPending > 0 {
+		v.fadeTotal = v.fadeInPending
+		v.fadeRemaining = v.fadeInPending
+		v.fadeInPending = 0
+		v.previousFadeGain = 0
+		v.currentFadeGain = 0
+	} else {
+		v.fadeTotal = 0
+		v.fadeRemaining = 0
+		v.previousFadeGain = 1
+		v.currentFadeGain = 1
+	}
 }
 
 func (v *voice) end() {
@@ -142,8 +176,27 @@ func (v *voice) kill() {
 	v.noteGain = 0
 }
 
+// beginFadeOut turns this voice into a fading tail after it has been stolen.
+// The voice keeps rendering (its envelopes, oscillator and pedal state keep
+// their normal behavior) while its gain ramps from the current value to zero
+// over the given number of samples.
+func (v *voice) beginFadeOut(fadeLength int32) {
+	v.fadeOut = true
+	v.fadeTotal = fadeLength
+	v.fadeRemaining = fadeLength
+	// Start the ramp from the current gain; the voice may have been stolen
+	// in the middle of its own fade-in.
+	v.fadeStartGain = v.currentFadeGain
+	v.previousFadeGain = v.currentFadeGain
+}
+
 func (v *voice) process() bool {
 	if v.noteGain < nonAudible {
+		return false
+	}
+
+	if v.fadeOut && v.fadeRemaining == 0 {
+		// The fade-out has completed in the previous block.
 		return false
 	}
 
@@ -226,6 +279,20 @@ func (v *voice) process() bool {
 	}
 
 	v.voiceLength += v.synthesizer.BlockSize
+
+	// Advance the stealing crossfade, if any.
+	v.previousFadeGain = v.currentFadeGain
+	if v.fadeRemaining > 0 {
+		v.fadeRemaining -= v.synthesizer.BlockSize
+		if v.fadeRemaining < 0 {
+			v.fadeRemaining = 0
+		}
+		if v.fadeOut {
+			v.currentFadeGain = v.fadeStartGain * float32(v.fadeRemaining) / float32(v.fadeTotal)
+		} else {
+			v.currentFadeGain = float32(v.fadeTotal-v.fadeRemaining) / float32(v.fadeTotal)
+		}
+	}
 
 	return true
 }

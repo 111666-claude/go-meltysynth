@@ -88,6 +88,21 @@ sequencer.Render(left, right)
 
 
 
+## Smooth voice stealing
+
+When the polyphony limit is reached, a new note reuses the voice with the lowest priority. By default, the stolen voice is cut off instantly, which can cause a click when the stolen voice is still sounding. Enabling the smooth voice stealing mode makes the stolen voice fade out briefly while the new note starts at the original event time with a matching fade-in:
+
+```go
+settings := meltysynth.NewSynthesizerSettings(44100)
+settings.EnableSmoothVoiceStealing = true
+settings.VoiceStealingFadeSeconds = 0.005 // the crossfade length (default: 5 ms)
+synthesizer, _ := meltysynth.NewSynthesizer(soundFont, settings)
+```
+
+While a fade-out is in progress, the stolen voice occupies an extra tail voice. The number of tail voices is bounded by `MaximumPolyphony`, so the total number of voice objects never exceeds twice the polyphony limit no matter how frequently voices are stolen. When the smooth mode is disabled (the default), the output is identical to the previous behavior.
+
+
+
 ## Todo
 
 * __Wave synthesis__

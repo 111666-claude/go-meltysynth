@@ -16,7 +16,15 @@ type Synthesizer struct {
 	MaximumPolyphony      int32
 	EnableReverbAndChorus bool
 
+	// EnableSmoothVoiceStealing makes voice stealing crossfade the stolen
+	// voice out and the new voice in, instead of cutting the stolen voice
+	// off instantly. See SynthesizerSettings for details.
+	EnableSmoothVoiceStealing bool
+
 	minimumVoiceDuration int32
+
+	// The length of the stealing crossfade in samples.
+	voiceStealingFadeLength int32
 
 	presetLookup  map[int32]*Preset
 	defaultPreset *Preset
@@ -48,8 +56,16 @@ func NewSynthesizer(sf *SoundFont, settings *SynthesizerSettings) (*Synthesizer,
 	result.BlockSize = settings.BlockSize
 	result.MaximumPolyphony = settings.MaximumPolyphony
 	result.EnableReverbAndChorus = settings.EnableReverbAndChorus
+	result.EnableSmoothVoiceStealing = settings.EnableSmoothVoiceStealing
 
 	result.minimumVoiceDuration = settings.SampleRate / 500
+
+	if settings.EnableSmoothVoiceStealing {
+		result.voiceStealingFadeLength = int32(settings.VoiceStealingFadeSeconds * float32(settings.SampleRate))
+		if result.voiceStealingFadeLength < 1 {
+			result.voiceStealingFadeLength = 1
+		}
+	}
 
 	result.presetLookup = make(map[int32]*Preset)
 
@@ -254,6 +270,11 @@ func (s *Synthesizer) NoteOffAllChannel(channel int32, immediate bool) {
 				s.voices.voices[i].kill()
 			}
 		}
+		for i := 0; i < int(s.voices.fadeVoiceCount); i++ {
+			if s.voices.fading[i].channel == channel {
+				s.voices.fading[i].kill()
+			}
+		}
 		return
 	}
 	for i := 0; i < int(s.voices.activeVoiceCount); i++ {
@@ -324,9 +345,27 @@ func (s *Synthesizer) renderBlock() {
 		voice := s.voices.voices[i]
 		previousGainLeft := s.MasterVolume * voice.previousMixGainLeft
 		currentGainLeft := s.MasterVolume * voice.currentMixGainLeft
+		previousGainRight := s.MasterVolume * voice.previousMixGainRight
+		currentGainRight := s.MasterVolume * voice.currentMixGainRight
+		if voice.fadeTotal > 0 {
+			// This voice replaced a stolen one; ramp its gain in.
+			previousGainLeft *= voice.previousFadeGain
+			currentGainLeft *= voice.currentFadeGain
+			previousGainRight *= voice.previousFadeGain
+			currentGainRight *= voice.currentFadeGain
+		}
 		s.writeBlock(previousGainLeft, currentGainLeft, voice.block, s.blockLeft)
-		var previousGainRight = s.MasterVolume * voice.previousMixGainRight
-		var currentGainRight = s.MasterVolume * voice.currentMixGainRight
+		s.writeBlock(previousGainRight, currentGainRight, voice.block, s.blockRight)
+	}
+
+	// Stolen voices rendering their fade-out tails.
+	for i := 0; i < int(s.voices.fadeVoiceCount); i++ {
+		voice := s.voices.fading[i]
+		previousGainLeft := s.MasterVolume * voice.previousMixGainLeft * voice.previousFadeGain
+		currentGainLeft := s.MasterVolume * voice.currentMixGainLeft * voice.currentFadeGain
+		s.writeBlock(previousGainLeft, currentGainLeft, voice.block, s.blockLeft)
+		previousGainRight := s.MasterVolume * voice.previousMixGainRight * voice.previousFadeGain
+		currentGainRight := s.MasterVolume * voice.currentMixGainRight * voice.currentFadeGain
 		s.writeBlock(previousGainRight, currentGainRight, voice.block, s.blockRight)
 	}
 }
