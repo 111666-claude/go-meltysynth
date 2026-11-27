@@ -65,5 +65,12 @@ func NewSoundFont(r io.Reader) (*SoundFont, error) {
 	result.Presets = parameters.presets
 	result.Instruments = parameters.instruments
 
+	// Validate the sample data spans and build the reciprocal left/right
+	// pairing of linked stereo samples. Broken pairs, ROM samples and
+	// out-of-range data are rejected here rather than played as silence.
+	if err = validateAndLinkSamples(result.SampleHeaders, len(result.WaveData)); err != nil {
+		return nil, err
+	}
+
 	return result, nil
 }

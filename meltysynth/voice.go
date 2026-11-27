@@ -17,10 +17,18 @@ type voice struct {
 	vibLfo *lfo
 	modLfo *lfo
 
-	oscillator *oscillator
-	filter     *biQuadFilter
+	oscillator  *oscillator
+	filter      *biQuadFilter
+	filterRight *biQuadFilter
 
-	block []float32
+	block      []float32
+	blockRight []float32
+
+	// stereo is set when the region plays a validated linked stereo sample
+	// pair. In that case block carries the left channel and blockRight the
+	// right channel, and pan is ignored so the channel placement encoded
+	// in the SoundFont is preserved.
+	stereo bool
 
 	// A sudden change in the mix gain will cause pop noise.
 	// To avoid this, we save the mix gain of the previous block,
@@ -79,7 +87,9 @@ func newVoice(s *Synthesizer) *voice {
 		modLfo:      newLfo(s),
 		oscillator:  newOscillator(s),
 		filter:      newBiQuadFilter(s),
+		filterRight: newBiQuadFilter(s),
 		block:       make([]float32, s.BlockSize),
+		blockRight:  make([]float32, s.BlockSize),
 	}
 }
 
@@ -122,9 +132,19 @@ func (v *voice) start(region regionPair, channel int32, key int32, velocity int3
 	v.modEnv.startByRegion(region, key, velocity)
 	v.vibLfo.startVibrato(region, key, velocity)
 	v.modLfo.startModulation(region, key, velocity)
-	v.oscillator.startByRegion(v.synthesizer.SoundFont.WaveData, region)
+
+	// A validated left-channel sample starts a linked stereo pair; every
+	// other sample is played as ordinary mono.
+	v.stereo = region.instrument.Sample.isLeftChannel()
+	if v.stereo {
+		v.oscillator.startStereoByRegion(v.synthesizer.SoundFont.WaveData, region)
+	} else {
+		v.oscillator.startByRegion(v.synthesizer.SoundFont.WaveData, region)
+	}
 	v.filter.clearBuffer()
 	v.filter.setLowPassFilter(v.cutoff, v.resonance)
+	v.filterRight.clearBuffer()
+	v.filterRight.setLowPassFilter(v.cutoff, v.resonance)
 
 	v.smoothedCutoff = v.cutoff
 
@@ -163,8 +183,14 @@ func (v *voice) process() bool {
 	modPitchChange := v.modLfoToPitch*v.modLfo.value + v.modEnvToPitch*v.modEnv.value
 	channelPitchChange := channelInfo.getTune() + channelInfo.getPitchBend()
 	pitch := float32(v.key) + vibPitchChange + modPitchChange + channelPitchChange
-	if !v.oscillator.process(v.block, pitch) {
-		return false
+	if v.stereo {
+		if !v.oscillator.processStereo(v.block, v.blockRight, pitch) {
+			return false
+		}
+	} else {
+		if !v.oscillator.process(v.block, pitch) {
+			return false
+		}
 	}
 
 	if v.dynamicCutoff {
@@ -184,8 +210,12 @@ func (v *voice) process() bool {
 		}
 
 		v.filter.setLowPassFilter(v.smoothedCutoff, v.resonance)
+		v.filterRight.setLowPassFilter(v.smoothedCutoff, v.resonance)
 	}
 	v.filter.process(v.block)
+	if v.stereo {
+		v.filterRight.process(v.blockRight)
+	}
 
 	v.previousMixGainLeft = v.currentMixGainLeft
 	v.previousMixGainRight = v.currentMixGainRight
@@ -202,17 +232,24 @@ func (v *voice) process() bool {
 		mixGain *= calcDecibelsToLinear(decibels)
 	}
 
-	angle := float32(math.Pi/200) * (channelInfo.getPan() + v.instrumentPan + 50)
-	switch {
-	case angle <= 0:
+	if v.stereo {
+		// Linked samples already encode the stereo placement: route the
+		// two channels directly, ignoring channel and instrument pan.
 		v.currentMixGainLeft = mixGain
-		v.currentMixGainRight = 0
-	case angle >= halfPi:
-		v.currentMixGainLeft = 0
 		v.currentMixGainRight = mixGain
-	default:
-		v.currentMixGainLeft = mixGain * float32(math.Cos(float64(angle)))
-		v.currentMixGainRight = mixGain * float32(math.Sin(float64(angle)))
+	} else {
+		angle := float32(math.Pi/200) * (channelInfo.getPan() + v.instrumentPan + 50)
+		switch {
+		case angle <= 0:
+			v.currentMixGainLeft = mixGain
+			v.currentMixGainRight = 0
+		case angle >= halfPi:
+			v.currentMixGainLeft = 0
+			v.currentMixGainRight = mixGain
+		default:
+			v.currentMixGainLeft = mixGain * float32(math.Cos(float64(angle)))
+			v.currentMixGainRight = mixGain * float32(math.Sin(float64(angle)))
+		}
 	}
 
 	v.currentReverbSend = calcClamp(channelInfo.getReverbSend()+v.instrumentReverb, 0, 1)

@@ -249,6 +249,17 @@ func (s *Synthesizer) NoteOn(channel int32, key int32, velocity int32) {
 			for j := 0; j < instrumentCount; j++ {
 				instrumentRegion := presetRegion.Instrument.Regions[j]
 				if instrumentRegion.contains(key, velocity) {
+					// A linked stereo pair is normally referenced through
+					// its left channel only. Skip a right-channel region
+					// whose left partner is also referenced by another
+					// matching region of the same instrument, otherwise the
+					// pair would be played twice (once stereo, once mono).
+					if instrumentRegion.Sample.SampleType&sampleType_LocationMask == sampleType_Right &&
+						instrumentRegion.Sample.linkPartner != nil &&
+						s.instrumentReferencesSample(presetRegion.Instrument, instrumentRegion.Sample.linkPartner, key, velocity) {
+						continue
+					}
+
 					regionPair := newRegionPair(presetRegion, instrumentRegion)
 
 					voice := s.voices.requestNew(instrumentRegion, channel)
@@ -259,6 +270,17 @@ func (s *Synthesizer) NoteOn(channel int32, key int32, velocity int32) {
 			}
 		}
 	}
+}
+
+// instrumentReferencesSample reports whether the instrument has a region
+// matching the given key and velocity whose own sample is target.
+func (s *Synthesizer) instrumentReferencesSample(instrument *Instrument, target *SampleHeader, key int32, velocity int32) bool {
+	for _, region := range instrument.Regions {
+		if region.Sample == target && region.contains(key, velocity) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Synthesizer) NoteOffAll(immediate bool) {
@@ -359,7 +381,11 @@ func (s *Synthesizer) renderBlock() {
 		s.writeBlock(previousGainLeft, currentGainLeft, voice.block, s.blockLeft)
 		var previousGainRight = s.MasterVolume * voice.previousMixGainRight
 		var currentGainRight = s.MasterVolume * voice.currentMixGainRight
-		s.writeBlock(previousGainRight, currentGainRight, voice.block, s.blockRight)
+		rightBlock := voice.block
+		if voice.stereo {
+			rightBlock = voice.blockRight
+		}
+		s.writeBlock(previousGainRight, currentGainRight, rightBlock, s.blockRight)
 	}
 
 	if s.EnableReverbAndChorus {
@@ -376,7 +402,11 @@ func (s *Synthesizer) renderBlock() {
 			s.writeBlock(previousGainLeft, currentGainLeft, voice.block, s.chorusInputLeft)
 			previousGainRight := voice.previousChorusSend * voice.previousMixGainRight
 			currentGainRight := voice.currentChorusSend * voice.currentMixGainRight
-			s.writeBlock(previousGainRight, currentGainRight, voice.block, s.chorusInputRight)
+			rightBlock := voice.block
+			if voice.stereo {
+				rightBlock = voice.blockRight
+			}
+			s.writeBlock(previousGainRight, currentGainRight, rightBlock, s.chorusInputRight)
 		}
 		s.chorus.process(s.chorusInputLeft, s.chorusInputRight, s.chorusOutputLeft, s.chorusOutputRight)
 		arrayMultiplyAdd(s.MasterVolume, s.chorusOutputLeft, s.blockLeft)
@@ -390,6 +420,11 @@ func (s *Synthesizer) renderBlock() {
 			previousGain := s.reverb.getInputGain() * voice.previousReverbSend * (voice.previousMixGainLeft + voice.previousMixGainRight)
 			currentGain := s.reverb.getInputGain() * voice.currentReverbSend * (voice.currentMixGainLeft + voice.currentMixGainRight)
 			s.writeBlock(previousGain, currentGain, voice.block, s.reverbInput)
+			if voice.stereo {
+				previousGainRight := s.reverb.getInputGain() * voice.previousReverbSend * voice.previousMixGainRight
+				currentGainRight := s.reverb.getInputGain() * voice.currentReverbSend * voice.currentMixGainRight
+				s.writeBlock(previousGainRight, currentGainRight, voice.blockRight, s.reverbInput)
+			}
 		}
 		s.reverb.process(s.reverbInput, s.reverbOutputLeft, s.reverbOutputRight)
 		arrayMultiplyAdd(s.MasterVolume, s.reverbOutputLeft, s.blockLeft)
