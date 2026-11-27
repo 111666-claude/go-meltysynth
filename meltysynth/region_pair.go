@@ -66,6 +66,12 @@ func (region regionPair) GetInitialFilterCutoffFrequency() float32 {
 	return calcCentsToHertz(float32(region.getGeneratorValue(gen_InitialFilterCutoffFrequency)))
 }
 
+// getInitialFilterCutoffCents returns the generator-based cutoff in the
+// native SF2 unit (absolute cents), before modulator contributions.
+func (region regionPair) getInitialFilterCutoffCents() int32 {
+	return region.getGeneratorValue(gen_InitialFilterCutoffFrequency)
+}
+
 func (region regionPair) GetInitialFilterQ() float32 {
 	return float32(0.1) * float32(region.getGeneratorValue(gen_InitialFilterQ))
 }

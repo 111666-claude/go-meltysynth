@@ -6,9 +6,10 @@ import (
 
 type zone struct {
 	generators []generator
+	modulators []modulator
 }
 
-func createZones(infos []*zoneInfo, generators []generator) ([]*zone, error) {
+func createZones(infos []*zoneInfo, generators []generator, modulators []modulator) ([]*zone, error) {
 	if len(infos) <= 1 {
 		return nil, errors.New("no valid zone was found")
 	}
@@ -23,7 +24,25 @@ func createZones(infos []*zoneInfo, generators []generator) ([]*zone, error) {
 		zo := new(zone)
 		zo.generators = make([]generator, info.generatorCount)
 		for j := int32(0); j < info.generatorCount; j++ {
-			zo.generators[j] = generators[info.generatorIndex+j]
+			index := info.generatorIndex + j
+			if index < 0 || int(index) >= len(generators) {
+				return nil, errors.New("the generator index in the zone list is out of range")
+			}
+			zo.generators[j] = generators[index]
+		}
+
+		// The list is positional (the bag table indexes it), so unsupported
+		// records keep their slot while parsing; only supported ones are
+		// copied into the zone.
+		zo.modulators = make([]modulator, 0, info.modulatorCount)
+		for j := int32(0); j < info.modulatorCount; j++ {
+			index := info.modulatorIndex + j
+			if index < 0 || int(index) >= len(modulators) {
+				return nil, errors.New("the modulator index in the zone list is out of range")
+			}
+			if mod := modulators[index]; mod.supported {
+				zo.modulators = append(zo.modulators, mod)
+			}
 		}
 
 		zones[i] = zo
@@ -35,5 +54,6 @@ func createZones(infos []*zoneInfo, generators []generator) ([]*zone, error) {
 func createEmptyZone() *zone {
 	result := new(zone)
 	result.generators = make([]generator, 0)
+	result.modulators = make([]modulator, 0)
 	return result
 }

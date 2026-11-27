@@ -40,9 +40,11 @@ func newSoundFontParameters(r io.Reader) (*soundFontParameters, error) {
 	var presetInfos []*presetInfo
 	var presetBag []*zoneInfo
 	var presetGenerators []generator
+	var presetModulators []modulator
 	var instrumentInfos []*instrumentInfo
 	var instrumentBag []*zoneInfo
 	var instrumentGenerators []generator
+	var instrumentModulators []modulator
 	var sampleHeaders []*SampleHeader
 
 	for pos < end {
@@ -66,7 +68,7 @@ func newSoundFontParameters(r io.Reader) (*soundFontParameters, error) {
 		case "pbag":
 			presetBag, err = readZonesFromChunk(r, size)
 		case "pmod":
-			err = discardModulatorData(r, size)
+			presetModulators, err = readModulatorsFromChunk(r, size)
 		case "pgen":
 			presetGenerators, err = readGeneratorsFromChunk(r, size)
 		case "inst":
@@ -74,7 +76,7 @@ func newSoundFontParameters(r io.Reader) (*soundFontParameters, error) {
 		case "ibag":
 			instrumentBag, err = readZonesFromChunk(r, size)
 		case "imod":
-			err = discardModulatorData(r, size)
+			instrumentModulators, err = readModulatorsFromChunk(r, size)
 		case "igen":
 			instrumentGenerators, err = readGeneratorsFromChunk(r, size)
 		case "shdr":
@@ -116,7 +118,7 @@ func newSoundFontParameters(r io.Reader) (*soundFontParameters, error) {
 
 	parameters.sampleHeaders = sampleHeaders
 
-	instrumentZones, err := createZones(instrumentBag, instrumentGenerators)
+	instrumentZones, err := createZones(instrumentBag, instrumentGenerators, instrumentModulators)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +128,7 @@ func newSoundFontParameters(r io.Reader) (*soundFontParameters, error) {
 		return nil, err
 	}
 
-	presetZones, err := createZones(presetBag, presetGenerators)
+	presetZones, err := createZones(presetBag, presetGenerators, presetModulators)
 	if err != nil {
 		return nil, err
 	}

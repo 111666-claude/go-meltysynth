@@ -7,6 +7,7 @@ import (
 type InstrumentRegion struct {
 	Sample *SampleHeader
 	gs     [61]int16
+	mods   []modulator
 }
 
 func createInstrumentRegion(inst *Instrument, global *zone, local *zone, samples []*SampleHeader) (*InstrumentRegion, error) {
@@ -39,6 +40,10 @@ func createInstrumentRegion(inst *Instrument, global *zone, local *zone, samples
 	for i := 0; i < len(local.generators); i++ {
 		result.setParameter(local.generators[i])
 	}
+
+	// Modulators follow the same global-then-local hierarchy as generators.
+	result.mods = append(result.mods, global.modulators...)
+	result.mods = append(result.mods, local.modulators...)
 
 	id := result.gs[gen_SampleID]
 	if !(0 <= id && int(id) < len(samples)) {

@@ -58,6 +58,18 @@ type voice struct {
 	modLfoToVolume float32
 	dynamicVolume  bool
 
+	// Bounded SF2 modulator support (velocity -> initial attenuation,
+	// CC1 -> filter cutoff, and the inverse source/destination pairings).
+	presetMods     []modulator
+	instrumentMods []modulator
+	// Velocity-sourced attenuation, in the SF2 unit of 0.1 dB. Clamped to
+	// the non-negative range mandated by the specification.
+	fixedModAttenuation float32
+	// Velocity-sourced cutoff contribution, in cents.
+	fixedModCutoffCents int32
+	dynamicAttenuation  bool
+	dynamicCutoffMod    bool
+
 	instrumentPan    float32
 	instrumentReverb float32
 	instrumentChorus float32
@@ -89,18 +101,32 @@ func (v *voice) start(region regionPair, channel int32, key int32, velocity int3
 	v.key = key
 	v.velocity = velocity
 
+	// Evaluate the SoundFont modulators. Velocity-sourced contributions are
+	// fixed for the whole note; CC1 contributions are re-evaluated per block.
+	v.presetMods = region.preset.mods
+	v.instrumentMods = region.instrument.mods
+	v.fixedModAttenuation, v.fixedModCutoffCents, v.dynamicAttenuation, v.dynamicCutoffMod =
+		v.evaluateModulators(velocity, nil, false)
+
 	if velocity > 0 {
 		// According to the Polyphone's implementation, the initial attenuation should be reduced to 40%.
 		// I'm not sure why, but this indeed improves the loudness variability.
 		sampleAttenuation := 0.4 * region.GetInitialAttenuation()
 		filterAttenuation := 0.5 * region.GetInitialFilterQ()
-		decibels := 2*calcLinearToDecibels(float32(velocity)/float32(127)) - sampleAttenuation - filterAttenuation
+		// Modulator amounts are expressed in 0.1 dB; the initial attenuation
+		// generator uses the same unit. Per the SF2 specification, attenuation
+		// cannot be negative, so the total is clamped to the non-negative range.
+		modAttenuation := 0.4 * v.fixedModAttenuation
+		decibels := 2*calcLinearToDecibels(float32(velocity)/float32(127)) - sampleAttenuation - filterAttenuation - modAttenuation
 		v.noteGain = calcDecibelsToLinear(decibels)
 	} else {
 		v.noteGain = 0
 	}
 
-	v.cutoff = region.GetInitialFilterCutoffFrequency()
+	// The base cutoff is the generator value plus the fixed (velocity-sourced)
+	// modulator contribution, both expressed in absolute cents.
+	baseCutoffCents := region.getInitialFilterCutoffCents() + v.fixedModCutoffCents
+	v.cutoff = calcCentsToHertz(float32(baseCutoffCents))
 	v.resonance = calcDecibelsToLinear(region.GetInitialFilterQ())
 
 	v.vibLfoToPitch = 0.01 * float32(region.GetVibratoLfoToPitch())
@@ -167,8 +193,14 @@ func (v *voice) process() bool {
 		return false
 	}
 
-	if v.dynamicCutoff {
+	if v.dynamicCutoff || v.dynamicCutoffMod {
 		cents := float32(v.modLfoToCutoff)*v.modLfo.value + float32(v.modEnvToCutoff)*v.modEnv.value
+		if v.dynamicCutoffMod {
+			// Re-evaluate the CC1-sourced cutoff modulators so that controller
+			// changes while the note is held take effect immediately.
+			_, modCents, _, _ := v.evaluateModulators(v.velocity, channelInfo, true)
+			cents += float32(modCents)
+		}
 		factor := calcCentsToMultiplyingFactor(cents)
 		newCutoff := factor * v.cutoff
 
@@ -200,6 +232,12 @@ func (v *voice) process() bool {
 	if v.dynamicVolume {
 		decibels := v.modLfoToVolume * v.modLfo.value
 		mixGain *= calcDecibelsToLinear(decibels)
+	}
+	if v.dynamicAttenuation {
+		// CC1-sourced initial attenuation, in the SF2 unit of 0.1 dB.
+		// Re-evaluated per block to follow live controller changes.
+		modAttenuation, _, _, _ := v.evaluateModulators(v.velocity, channelInfo, true)
+		mixGain *= calcDecibelsToLinear(-0.1 * modAttenuation)
 	}
 
 	angle := float32(math.Pi/200) * (channelInfo.getPan() + v.instrumentPan + 50)
@@ -249,4 +287,65 @@ func (v *voice) getPriority() float32 {
 		return 0
 	}
 	return v.volEnv.priority
+}
+
+// evaluateModulators sums the supported modulator records of both the preset
+// and the instrument layer (the SF2 hierarchy: both layers act on the same
+// generators and their amounts add).
+//
+// When channelInfo is nil only velocity-sourced records are evaluated, which
+// is enough to compute the fixed note-on contributions. The returned flags
+// indicate whether any CC1-sourced record exists, so the per-block path can
+// stay inactive for ordinary SoundFonts.
+func (v *voice) evaluateModulators(velocity int32, channelInfo *channel, perBlock bool) (attenuation float32, cutoffCents int32, dynamicAttenuation bool, dynamicCutoff bool) {
+	var attenuationSum float32
+	var cutoffSum int32
+
+	evaluate := func(mods []modulator) {
+		for i := range mods {
+			mod := &mods[i]
+			if perBlock {
+				if mod.sourceKind != modSourceCC1 {
+					continue
+				}
+			} else if mod.sourceKind != modSourceVelocity {
+				if mod.sourceKind == modSourceCC1 {
+					switch mod.destination {
+					case gen_InitialAttenuation:
+						dynamicAttenuation = true
+					case gen_InitialFilterCutoffFrequency:
+						dynamicCutoff = true
+					}
+				}
+				continue
+			}
+
+			value := mod.sourceValue(velocity, channelInfo)
+			amount := float32(mod.amount) * value
+
+			switch mod.destination {
+			case gen_InitialAttenuation:
+				attenuationSum += amount
+			case gen_InitialFilterCutoffFrequency:
+				cutoffSum += int32(amount)
+			}
+		}
+	}
+
+	evaluate(v.presetMods)
+	evaluate(v.instrumentMods)
+
+	// Per the SF2 specification, initial attenuation is non-negative; the
+	// amount unit is 0.1 dB. Cutoff contributions are clamped to the valid
+	// signed 16-bit generator range for deterministic behavior.
+	if attenuationSum < 0 {
+		attenuationSum = 0
+	}
+	if cutoffSum < -32768 {
+		cutoffSum = -32768
+	} else if cutoffSum > 32767 {
+		cutoffSum = 32767
+	}
+
+	return attenuationSum, cutoffSum, dynamicAttenuation, dynamicCutoff
 }

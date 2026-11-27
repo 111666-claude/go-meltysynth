@@ -7,6 +7,7 @@ import (
 type PresetRegion struct {
 	Instrument *Instrument
 	gs         [61]int16
+	mods       []modulator
 }
 
 func createPresetRegion(preset *Preset, global *zone, local *zone, instruments []*Instrument) (*PresetRegion, error) {
@@ -22,6 +23,10 @@ func createPresetRegion(preset *Preset, global *zone, local *zone, instruments [
 	for i := 0; i < len(local.generators); i++ {
 		result.setParameter(local.generators[i])
 	}
+
+	// Modulators follow the same global-then-local hierarchy as generators.
+	result.mods = append(result.mods, global.modulators...)
+	result.mods = append(result.mods, local.modulators...)
 
 	id := result.gs[gen_Instrument]
 	if !(0 <= id && int(id) < len(instruments)) {
