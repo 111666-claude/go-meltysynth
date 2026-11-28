@@ -56,6 +56,29 @@ right := make([]float32, length)
 synthesizer.Render(left, right)
 ```
 
+### Controller smoothing
+
+When the channel volume (CC7), pan (CC10) or expression (CC11) controller
+changes abruptly, the synthesizer normally applies the new value immediately,
+which can produce zipper noise. Optional smoothing interpolates each change
+linearly over a configurable number of output samples:
+
+```go
+settings := meltysynth.NewSynthesizerSettings(44100)
+
+// Interpolate CC7/CC10/CC11 changes over 8 output samples.
+// The default value of 0 keeps the historical (immediate) behavior.
+settings.ControllerSmoothingLength = 8
+
+synthesizer, _ := meltysynth.NewSynthesizer(soundFont, settings)
+```
+
+Smoothing is sample-accurate: rendering a buffer in one `Render` call or in
+several smaller calls produces identical output. A value of `0` disables
+smoothing and leaves the rendered output bit-identical to the unsmoothed
+synthesizer. Invalid (negative) values are rejected by the settings
+validation.
+
 Another example code to synthesize a MIDI file:
 
 ```go

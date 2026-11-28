@@ -32,6 +32,20 @@ type voice struct {
 	currentMixGainLeft   float32
 	currentMixGainRight  float32
 
+	// Sample-accurate per-sample controller factors (the squared
+	// volume*expression gain and the stereo pan factors), allocated only
+	// when controller smoothing is enabled. These contain exactly the
+	// controller ramps and nothing else, so the block-level cross-fade can
+	// be applied separately to the block-constant tone gain without
+	// stretching the controller transition over the whole block.
+	smoothedMixGainLeft  []float32
+	smoothedMixGainRight []float32
+
+	// Block-constant (controller-independent) mix gain of the previous and
+	// current block: note gain * volume envelope * LFO volume.
+	previousToneGain float32
+	currentToneGain  float32
+
 	previousReverbSend float32
 	previousChorusSend float32
 	currentReverbSend  float32
@@ -71,7 +85,7 @@ type voice struct {
 }
 
 func newVoice(s *Synthesizer) *voice {
-	return &voice{
+	v := &voice{
 		synthesizer: s,
 		volEnv:      newVolumeEnvelope(s),
 		modEnv:      newModulationEnvelope(s),
@@ -81,6 +95,11 @@ func newVoice(s *Synthesizer) *voice {
 		filter:      newBiQuadFilter(s),
 		block:       make([]float32, s.BlockSize),
 	}
+	if s.controllerSmoothingEnabled {
+		v.smoothedMixGainLeft = make([]float32, s.BlockSize)
+		v.smoothedMixGainRight = make([]float32, s.BlockSize)
+	}
+	return v
 }
 
 func (v *voice) start(region regionPair, channel int32, key int32, velocity int32) {
@@ -191,28 +210,33 @@ func (v *voice) process() bool {
 	v.previousMixGainRight = v.currentMixGainRight
 	v.previousReverbSend = v.currentReverbSend
 	v.previousChorusSend = v.currentChorusSend
+	v.previousToneGain = v.currentToneGain
 
-	// According to the GM spec, the following value should be squared.
-	ve := channelInfo.getVolume() * channelInfo.getExpression()
-	channelGain := ve * ve
+	if v.synthesizer.controllerSmoothingEnabled {
+		v.processSmoothedGains()
+	} else {
+		// According to the GM spec, the following value should be squared.
+		ve := channelInfo.getVolume() * channelInfo.getExpression()
+		channelGain := ve * ve
 
-	mixGain := v.noteGain * channelGain * v.volEnv.value
-	if v.dynamicVolume {
-		decibels := v.modLfoToVolume * v.modLfo.value
-		mixGain *= calcDecibelsToLinear(decibels)
-	}
+		mixGain := v.noteGain * channelGain * v.volEnv.value
+		if v.dynamicVolume {
+			decibels := v.modLfoToVolume * v.modLfo.value
+			mixGain *= calcDecibelsToLinear(decibels)
+		}
 
-	angle := float32(math.Pi/200) * (channelInfo.getPan() + v.instrumentPan + 50)
-	switch {
-	case angle <= 0:
-		v.currentMixGainLeft = mixGain
-		v.currentMixGainRight = 0
-	case angle >= halfPi:
-		v.currentMixGainLeft = 0
-		v.currentMixGainRight = mixGain
-	default:
-		v.currentMixGainLeft = mixGain * float32(math.Cos(float64(angle)))
-		v.currentMixGainRight = mixGain * float32(math.Sin(float64(angle)))
+		angle := float32(math.Pi/200) * (channelInfo.getPan() + v.instrumentPan + 50)
+		switch {
+		case angle <= 0:
+			v.currentMixGainLeft = mixGain
+			v.currentMixGainRight = 0
+		case angle >= halfPi:
+			v.currentMixGainLeft = 0
+			v.currentMixGainRight = mixGain
+		default:
+			v.currentMixGainLeft = mixGain * float32(math.Cos(float64(angle)))
+			v.currentMixGainRight = mixGain * float32(math.Sin(float64(angle)))
+		}
 	}
 
 	v.currentReverbSend = calcClamp(channelInfo.getReverbSend()+v.instrumentReverb, 0, 1)
@@ -223,11 +247,61 @@ func (v *voice) process() bool {
 		v.previousMixGainRight = v.currentMixGainRight
 		v.previousReverbSend = v.currentReverbSend
 		v.previousChorusSend = v.currentChorusSend
+		v.previousToneGain = v.currentToneGain
 	}
 
 	v.voiceLength += v.synthesizer.BlockSize
 
 	return true
+}
+
+// processSmoothedGains builds, for every sample of the current block, the
+// controller-dependent part of the mix gain: the squared volume*expression
+// gain and the stereo pan factors. These per-sample factors hold exactly the
+// controller ramps. The controller-independent tone gain (note gain * volume
+// envelope * LFO volume) is block-constant and is cross-faded separately by
+// the synthesizer, so a controller transition of N samples is never stretched
+// across the whole block.
+func (v *voice) processSmoothedGains() {
+	blockSize := int(v.synthesizer.BlockSize)
+	volumes := v.synthesizer.smoothedVolume[v.channel]
+	expressions := v.synthesizer.smoothedExpression[v.channel]
+	pans := v.synthesizer.smoothedPan[v.channel]
+
+	// Block-constant controller-independent gain.
+	toneGain := v.noteGain * v.volEnv.value
+	if v.dynamicVolume {
+		decibels := v.modLfoToVolume * v.modLfo.value
+		toneGain *= calcDecibelsToLinear(decibels)
+	}
+	v.currentToneGain = toneGain
+
+	instrumentPan := v.instrumentPan
+	angleFactor := float32(math.Pi / 200)
+
+	for i := 0; i < blockSize; i++ {
+		// According to the GM spec, the following value should be squared.
+		ve := volumes[i] * expressions[i]
+		channelGain := ve * ve
+
+		angle := angleFactor * (pans[i] + instrumentPan + 50)
+		switch {
+		case angle <= 0:
+			v.smoothedMixGainLeft[i] = channelGain
+			v.smoothedMixGainRight[i] = 0
+		case angle >= halfPi:
+			v.smoothedMixGainLeft[i] = 0
+			v.smoothedMixGainRight[i] = channelGain
+		default:
+			v.smoothedMixGainLeft[i] = channelGain * float32(math.Cos(float64(angle)))
+			v.smoothedMixGainRight[i] = channelGain * float32(math.Sin(float64(angle)))
+		}
+	}
+
+	// Total block-end gains, used for the reverb send (which keeps its
+	// original block-ramped behavior) and for first-block initialization.
+	v.currentMixGainLeft = toneGain * v.smoothedMixGainLeft[blockSize-1]
+	v.currentMixGainRight = toneGain * v.smoothedMixGainRight[blockSize-1]
 }
 
 func (v *voice) releaseIfNecessary(channelInfo *channel) {

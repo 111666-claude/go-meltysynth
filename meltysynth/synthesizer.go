@@ -18,6 +18,12 @@ type Synthesizer struct {
 
 	minimumVoiceDuration int32
 
+	// When greater than zero, changes of the volume (CC7), pan (CC10) and
+	// expression (CC11) controllers are interpolated over this many output
+	// samples instead of taking effect immediately.
+	controllerSmoothingLength  int32
+	controllerSmoothingEnabled bool
+
 	presetLookup  map[int32]*Preset
 	defaultPreset *Preset
 
@@ -27,6 +33,12 @@ type Synthesizer struct {
 
 	blockLeft  []float32
 	blockRight []float32
+
+	// Per-block, per-channel smoothed controller values, allocated only
+	// when controller smoothing is enabled.
+	smoothedVolume     [][]float32
+	smoothedPan        [][]float32
+	smoothedExpression [][]float32
 
 	inverseBlockSize float32
 
@@ -55,6 +67,9 @@ func NewSynthesizer(sf *SoundFont, settings *SynthesizerSettings) (*Synthesizer,
 	result.EnableReverbAndChorus = settings.EnableReverbAndChorus
 
 	result.minimumVoiceDuration = settings.SampleRate / 500
+
+	result.controllerSmoothingLength = settings.ControllerSmoothingLength
+	result.controllerSmoothingEnabled = settings.ControllerSmoothingLength > 0
 
 	result.presetLookup = make(map[int32]*Preset)
 
@@ -85,6 +100,17 @@ func NewSynthesizer(sf *SoundFont, settings *SynthesizerSettings) (*Synthesizer,
 
 	result.blockLeft = make([]float32, result.BlockSize)
 	result.blockRight = make([]float32, result.BlockSize)
+
+	if result.controllerSmoothingEnabled {
+		result.smoothedVolume = make([][]float32, synth_channelCount)
+		result.smoothedPan = make([][]float32, synth_channelCount)
+		result.smoothedExpression = make([][]float32, synth_channelCount)
+		for i := int32(0); i < synth_channelCount; i++ {
+			result.smoothedVolume[i] = make([]float32, result.BlockSize)
+			result.smoothedPan[i] = make([]float32, result.BlockSize)
+			result.smoothedExpression[i] = make([]float32, result.BlockSize)
+		}
+	}
 
 	result.inverseBlockSize = 1 / float32(result.BlockSize)
 
@@ -330,8 +356,20 @@ func (s *Synthesizer) Render(left []float32, right []float32) {
 }
 
 func (s *Synthesizer) renderBlock() {
-	s.voices.process()
+	if s.controllerSmoothingEnabled {
+		// Advance the controller ramps on every channel, even when the
+		// channel has no active voices, so that smoother state is measured
+		// purely in output samples and chunking the Render call never
+		// changes the result.
+		for i := 0; i < len(s.channels); i++ {
+			ch := s.channels[i]
+			ch.volumeSmoother.processBlock(s.smoothedVolume[i])
+			ch.panSmoother.processBlock(s.smoothedPan[i])
+			ch.expressionSmoother.processBlock(s.smoothedExpression[i])
+		}
+	}
 
+	s.voices.process()
 	for i := 0; i < int(s.BlockSize); i++ {
 		s.blockLeft[i] = 0
 		s.blockRight[i] = 0
@@ -339,6 +377,15 @@ func (s *Synthesizer) renderBlock() {
 
 	for i := 0; i < int(s.voices.activeVoiceCount); i++ {
 		voice := s.voices.voices[i]
+
+		if s.controllerSmoothingEnabled {
+			previousToneGain := s.MasterVolume * voice.previousToneGain
+			currentToneGain := s.MasterVolume * voice.currentToneGain
+			s.writeBlockSmoothed(previousToneGain, currentToneGain, voice.smoothedMixGainLeft, voice.block, s.blockLeft)
+			s.writeBlockSmoothed(previousToneGain, currentToneGain, voice.smoothedMixGainRight, voice.block, s.blockRight)
+			continue
+		}
+
 		previousGainLeft := s.MasterVolume * voice.previousMixGainLeft
 		currentGainLeft := s.MasterVolume * voice.currentMixGainLeft
 		s.writeBlock(previousGainLeft, currentGainLeft, voice.block, s.blockLeft)
@@ -373,5 +420,23 @@ func (s *Synthesizer) writeBlock(previousGain float32, currentGain float32, sour
 	} else {
 		step := s.inverseBlockSize * (currentGain - previousGain)
 		arrayMultiplyAddSlope(previousGain, step, source, destination)
+	}
+}
+
+// writeBlockSmoothed mixes a voice block using its sample-accurate controller
+// gain curve. The curve holds only the per-sample volume/expression/pan
+// factors, while the block-constant tone gain is cross-faded between
+// previousToneGain and currentToneGain, so controller transitions keep their
+// exact configured sample length and consecutive blocks stay continuous.
+func (s *Synthesizer) writeBlockSmoothed(previousToneGain float32, currentToneGain float32, controllerGain []float32, source []float32, destination []float32) {
+	if math.Max(float64(previousToneGain), float64(currentToneGain)) < float64(nonAudible) {
+		return
+	}
+
+	if math.Abs(float64(currentToneGain-previousToneGain)) < 1.0e-3 {
+		arrayMultiplyAddGainCurve(currentToneGain, controllerGain, source, destination)
+	} else {
+		step := s.inverseBlockSize * (currentToneGain - previousToneGain)
+		arrayMultiplyAddGainCurveSlope(previousToneGain, step, controllerGain, source, destination)
 	}
 }

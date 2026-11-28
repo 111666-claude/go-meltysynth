@@ -22,6 +22,14 @@ type channel struct {
 	fineTune       int16
 
 	pitchBend float32
+
+	// Optional sample-accurate smoothing of the volume (CC7), pan (CC10)
+	// and expression (CC11) controllers. The raw values above always hold
+	// the latest requested controller state, while the smoothers hold the
+	// values actually applied to the rendered samples.
+	volumeSmoother     controllerSmoother
+	panSmoother        controllerSmoother
+	expressionSmoother controllerSmoother
 }
 
 func newChannel(s *Synthesizer, isPercussionChannel bool) *channel {
@@ -33,6 +41,19 @@ func newChannel(s *Synthesizer, isPercussionChannel bool) *channel {
 	result.reset()
 
 	return result
+}
+
+// clampControllerValue restricts an incoming MIDI controller value to the
+// valid 7-bit range. Invalid values are clamped instead of corrupting the
+// 14-bit representation shared by the coarse and fine controllers.
+func clampControllerValue(value int32) int32 {
+	if value < 0 {
+		return 0
+	}
+	if value > 127 {
+		return 127
+	}
+	return value
 }
 
 func (ch *channel) reset() {
@@ -59,6 +80,16 @@ func (ch *channel) reset() {
 	ch.fineTune = 8192
 
 	ch.pitchBend = 0
+
+	// A full reset takes effect immediately, so any transition in progress
+	// is discarded and the smoothers snap to the default values.
+	length := ch.synthesizer.controllerSmoothingLength
+	ch.volumeSmoother.length = length
+	ch.panSmoother.length = length
+	ch.expressionSmoother.length = length
+	ch.volumeSmoother.resetValue(ch.getVolume())
+	ch.panSmoother.resetValue(ch.getPan())
+	ch.expressionSmoother.resetValue(ch.getExpression())
 }
 
 func (ch *channel) resetAllControllers() {
@@ -69,6 +100,11 @@ func (ch *channel) resetAllControllers() {
 	ch.rpn = -1
 
 	ch.pitchBend = 0
+
+	// Reset All Controllers (CC121) restores the expression controller to
+	// its maximum; volume and pan are intentionally left untouched, as
+	// prescribed by the MIDI specification.
+	ch.expressionSmoother.setTarget(ch.getExpression())
 }
 
 func (ch *channel) setBank(value int32) {
@@ -92,27 +128,39 @@ func (ch *channel) setModulationFine(value int32) {
 }
 
 func (ch *channel) setVolumeCoarse(value int32) {
+	value = clampControllerValue(value)
 	ch.volume = int16((int32(ch.volume) & 0x7F) | (value << 7))
+	ch.volumeSmoother.setTarget(ch.getVolume())
 }
 
 func (ch *channel) setVolumeFine(value int32) {
+	value = clampControllerValue(value)
 	ch.volume = int16((int32(ch.volume) & 0xFF80) | value)
+	ch.volumeSmoother.setTarget(ch.getVolume())
 }
 
 func (ch *channel) setPanCoarse(value int32) {
+	value = clampControllerValue(value)
 	ch.pan = int16((int32(ch.pan) & 0x7F) | (value << 7))
+	ch.panSmoother.setTarget(ch.getPan())
 }
 
 func (ch *channel) setPanFine(value int32) {
+	value = clampControllerValue(value)
 	ch.pan = int16((int32(ch.pan) & 0xFF80) | value)
+	ch.panSmoother.setTarget(ch.getPan())
 }
 
 func (ch *channel) setExpressionCoarse(value int32) {
+	value = clampControllerValue(value)
 	ch.expression = int16((int32(ch.expression) & 0x7F) | (value << 7))
+	ch.expressionSmoother.setTarget(ch.getExpression())
 }
 
 func (ch *channel) setExpressionFine(value int32) {
+	value = clampControllerValue(value)
 	ch.expression = int16((int32(ch.expression) & 0xFF80) | value)
+	ch.expressionSmoother.setTarget(ch.getExpression())
 }
 
 func (ch *channel) setHoldPedal(value int32) {
